@@ -444,6 +444,10 @@ struct Engine {
     ncx::PoolArena pool_arena;  // VMM backing for tier.d_pool when kv_elastic is on: unmaps tail hot slots to feed long-ctx KV growth
     bool kv_elastic = false;
     bool pool_elastic = false;
+    size_t vision_loan_bytes = 0;
+    size_t vision_pool_before = 0, vision_pool_trimmed = 0;
+    bool lend_vision_pool();
+    void restore_vision_pool();
     NcKvType kv_type = parse_kv_type();
     size_t kv_logged = 0;
     cudaStream_t st = nullptr;
@@ -2076,7 +2080,7 @@ void Engine::setup_experts() {
     for (int attempt = 0; attempt < 8; ++attempt) {
         const int neq = (int)std::min<size_t>(total_experts, pool_bytes / tier.slot_bytes);
         if (neq < MIN_POOL_SLOTS) { std::fprintf(stderr, "[ncx] VRAM budget too small for the expert pool (%d slots; minimum %d)\n", neq, MIN_POOL_SLOTS); std::exit(6); }
-        if (kv_elastic && pool_arena.init(0, pool_bytes)) {
+        if ((kv_elastic || vision_loan_bytes) && pool_arena.init(0, pool_bytes)) {
             pool_elastic = true;
             tier.d_pool = pool_arena.base();
             pool_bytes = pool_arena.mapped_bytes();
@@ -2660,6 +2664,64 @@ void Engine::restore_hot_pool_after_kv() {
                      tier.nhot_active, nh, mapped / 1073741824.0);
         tier.nhot_active = nh;
     }
+}
+
+bool Engine::lend_vision_pool() {
+    if (!vision_loan_bytes || !pool_elastic || peer || pp_on || vision_pool_before) return false;
+    const size_t mapped = pool_arena.mapped_bytes();
+    const size_t scratch = (size_t)tier.nscratch * tier.slot_bytes;
+    const size_t chunk_slack = 16ull << 20;  // PoolArena rounds the loan down to whole chunks.
+    if (mapped < scratch + vision_loan_bytes + chunk_slack) return false;
+
+    CK(cudaDeviceSynchronize());
+    vision_pool_before = mapped;
+    const size_t freed = pool_arena.trim_to(mapped - vision_loan_bytes - chunk_slack);
+    vision_pool_trimmed = pool_arena.mapped_bytes();
+    if (freed < vision_loan_bytes) {
+        restore_vision_pool();
+        return false;
+    }
+    std::fprintf(stderr, "[vision-pool] lent %.0f MiB to the GPU encoder\n", freed / 1048576.0);
+    return true;
+}
+
+void Engine::restore_vision_pool() {
+    if (!vision_pool_before) return;
+    const double t0 = now_s();
+    const size_t mapped = pool_arena.grow_to(vision_pool_before);
+    const auto fetched = tier.fetch_bytes;
+    const auto disk_before = tier.ssd_reads;
+    const int old_hot = tier.nhot_active;
+    int restored = 0;
+    for (int slot = 0; slot < old_hot; ++slot) {
+        const size_t end = tier.slot_off[(size_t)slot] + tier.slot_cap[(size_t)slot];
+        if (end <= vision_pool_trimmed) continue;
+        const int g = tier.slot_g[(size_t)slot];
+        if (end > mapped) {
+            tier.nhot_active = std::min(tier.nhot_active, slot);
+            if (g >= 0) {
+                tier.res[(size_t)g] = -1;
+                tier.slot_g[(size_t)slot] = -1;
+                tier.last[(size_t)slot] = 0;
+                tab_dirty[(size_t)(g / NEXP)] = 1;
+            }
+        } else if (g >= 0) {
+            fetch_expert(g, slot, stc);
+            ++restored;
+        }
+    }
+    if (stc) CK(cudaStreamSynchronize(stc));
+    if (tier.nhot_active < old_hot) {
+        for (size_t layer = 0; layer < tab_dirty.size(); ++layer)
+            if (tab_dirty[layer]) tab_flush((int)layer);
+        CK(cudaStreamSynchronize(st));
+        std::fprintf(stderr, "[vision-pool] partial restore: hot slots %d -> %d; other experts use their RAM or pack homes\n",
+                     old_hot, tier.nhot_active);
+    }
+    tier.fetch_bytes = fetched;
+    vision_pool_before = 0;
+    std::fprintf(stderr, "[vision-pool] restored %d hot experts in %.2fs (pack reads %llu)\n",
+                 restored, now_s() - t0, (unsigned long long)(tier.ssd_reads - disk_before));
 }
 
 bool Engine::ensure_kv_for(int tokens) {
@@ -4568,6 +4630,8 @@ int main(int argc, char** argv) {
     }
     int cpu_experts_arg = -1, prefix_cache_arg = 1, max_ckpts_arg = 12;
     int conv_cache_mib_arg = 0, conv_cache_slots_arg = 12, conv_cache_min_tokens_arg = 1024;
+    std::string conv_cache_dir_arg;
+    double conv_cache_gb_arg = 0.0;
     std::string predict_arg;
     int spec_arg = -1;
     bool no_mtp_arg = false, no_look_arg = false, no_pred_arg = false;
@@ -4624,6 +4688,8 @@ int main(int argc, char** argv) {
         else if (a == "--conversation-cache-mib") conv_cache_mib_arg = std::atoi(nx().c_str());
         else if (a == "--conversation-cache-slots") conv_cache_slots_arg = std::atoi(nx().c_str());
         else if (a == "--conversation-cache-min-tokens") conv_cache_min_tokens_arg = std::atoi(nx().c_str());
+        else if (a == "--conversation-cache-dir") conv_cache_dir_arg = nx();
+        else if (a == "--conversation-cache-gb") conv_cache_gb_arg = std::atof(nx().c_str());
         else if (a == "--vision") vision_pack = nx();
         else if (a == "--vision-mode") vision_mode = nx();
         else if (a == "--image") image_path = nx();
@@ -4720,13 +4786,20 @@ int main(int argc, char** argv) {
         cudaMemGetInfo(&fb, &tb);
         const double budget = (vram_cap > 0 ? std::min(vram_cap, tb / 1073741824.0) : tb / 1073741824.0);
         vision_gpu = vision_mode == "gpu" || (vision_mode == "auto" && budget >= 22.0);
+#if !defined(STRATA_USE_HIP)
+        if (cmd == "serve" && vision_gpu && !vision_pack.empty()) {
+            const char* value = std::getenv("NCX_VISION_BORROW_MIB");
+            const long mib = value ? std::strtol(value, nullptr, 10) : 0;
+            if (mib >= 2048 && mib <= 8192) e.vision_loan_bytes = (size_t)mib << 20;
+        }
+#endif
         if (!vision_pack.empty() && (cmd == "serve" || cmd == "image")) {
             // PR #10403: load vision before e.load() so setup_experts() sizes the pool against its real GPU footprint.
             std::string verr;
             size_t vf0 = 0, vt0 = 0, vf1 = 0, vt1 = 0;
             ncx_mem_info(&vf0, &vt0);
             const double tl = now_s();
-            if (!vision_enc.load(vision_pack, vision_gpu, verr)) { std::fprintf(stderr, "vision load: %s\n", verr.c_str()); return 1; }
+            if (!vision_enc.load(vision_pack, vision_gpu && !e.vision_loan_bytes, verr)) { std::fprintf(stderr, "vision load: %s\n", verr.c_str()); return 1; }
             vision_load_s = now_s() - tl;
             ncx_mem_info(&vf1, &vt1);
             if (vision_enc.on_gpu()) {
@@ -4765,8 +4838,19 @@ int main(int argc, char** argv) {
         g_serve_spec = spec_arg >= 0 ? spec_arg : ((covered >= 0.40 || (!e.cpool && e.acfg.spec_mtp)) ? 1 : 0);
         if (g_serve_spec) gdp_hist_setup(e);
         std::fprintf(stderr, "[ncx] serve: speculative decode %s (experts in VRAM %.0f%%)\n", g_serve_spec ? "on" : "off", 100.0 * covered);
+        std::string conv_identity;
+        if (!conv_cache_dir_arg.empty()) {  // what the bytes of a parked conversation depend on: this build, the model and drafter files
+            std::error_code fec;
+            conv_identity = std::string("strata-nemochonk ") + NCX_VERSION + " built " + __DATE__ + " " + __TIME__ + " model " + model + " " +
+                            std::to_string((unsigned long long)std::filesystem::file_size(model, fec)) + " dmtp " + dmtp_path;
+            if (!vision_pack.empty()) {  // the KV of a conversation with pictures also depends on the encoder that made their rows
+                const char* tile = std::getenv("NCX_VISION_QUERY_TILE");
+                conv_identity += " vision " + vision_pack + " " + std::to_string((unsigned long long)std::filesystem::file_size(vision_pack, fec)) +
+                                 " tile " + std::to_string(tile ? std::atoi(tile) : 0);
+            }
+        }
         return run_serve_ncx(e, tmax, prefix_cache_arg != 0, max_ckpts_arg, vision_pack.empty() ? nullptr : &vision_enc,
-                             conv_cache_mib_arg, conv_cache_slots_arg, conv_cache_min_tokens_arg);
+                             vision_pack, conv_cache_mib_arg, conv_cache_slots_arg, conv_cache_min_tokens_arg, conv_cache_dir_arg, conv_cache_gb_arg, conv_identity);
     }
     if (cmd == "image") {
         // image --vision VPACK [--vision-mode auto|gpu|cpu] --image PATH --ids-file F (prompt ids with the [IMG]=10 placeholders) --gen N

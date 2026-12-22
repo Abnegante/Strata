@@ -176,8 +176,8 @@ public:
         size_t freed = 0;
         while (!chunks_.empty() && chunks_.back().off >= keep) {
             const Chunk c = chunks_.back();
+            if (a.unmap(va_ + c.off, c.size) != CUDA_SUCCESS) break;
             chunks_.pop_back();
-            a.unmap(va_ + c.off, c.size);
             a.release(c.h);
             mapped_ = c.off;
             freed += c.size;

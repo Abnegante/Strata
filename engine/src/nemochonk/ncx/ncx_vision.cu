@@ -35,6 +35,7 @@ static inline rocblas_status cublasGemmStridedBatchedEx(
 #include <chrono>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 
 namespace {
@@ -364,6 +365,11 @@ struct GpuVision {
         const size_t nn = (size_t)n * n;
         int hc = (int)std::max<size_t>(1, std::min<size_t>(16, (size_t)(1ull << 30) / (nn * (4 + E))));
         while (16 % hc) --hc;
+        // Limit query rows, keeping every key and value in each softmax.
+        const char* tile_env = std::getenv("NCX_VISION_QUERY_TILE");
+        const int requested = tile_env ? std::atoi(tile_env) : 0;
+        const int query_tile = requested > 0 ? std::min(requested, n) : n;
+        const size_t scores = (size_t)n * query_tile * hc;
         size_t off = 0;
         auto take = [&](size_t b) {
             size_t o = off;
@@ -373,7 +379,7 @@ struct GpuVision {
         const size_t nd = (size_t)n * D * E, nf = (size_t)n * FF * E;
         const size_t o_img = take((size_t)3 * h * w * 4), o_pt = take((size_t)n * 588 * E), o_hid = take(nd), o_xn = take(nd),
                      o_q = take(nd), o_k = take(nd), o_v = take(nd), o_ao = take(nd), o_a = take(nf), o_b = take(nf),
-                     o_s = take(nn * hc * 4), o_p = take(nn * hc * E), o_unf = take((size_t)nt * 4 * D * E),
+                     o_s = take(scores * 4), o_p = take(scores * E), o_unf = take((size_t)nt * 4 * D * E),
                      o_mg = take((size_t)nt * D * E), o_ai = take((size_t)nt * 3072 * E), o_yo = take((size_t)nt * 3072 * E),
                      o_ob = take((size_t)nt * 3072 * 2);
         if (off > act_bytes) {
@@ -408,13 +414,18 @@ struct GpuVision {
             k_rope<T><<<(n * 1024 + 255) / 256, 256, 0, st>>>(q, n, wp, d_fr);
             k_rope<T><<<(n * 1024 + 255) / 256, 256, 0, st>>>(k, n, wp, d_fr);
             for (int h0 = 0; h0 < 16; h0 += hc) {
-                VCB(cublasGemmStridedBatchedEx(cb, CUBLAS_OP_T, CUBLAS_OP_N, n, n, 128, &one, k + h0 * 128, dt, 2048, 128, q + h0 * 128,
-                                               dt, 2048, 128, &zero, S, CUDA_R_32F, n, (long long)nn, hc, ctype(),
-                                               CUBLAS_GEMM_DEFAULT));
-                k_softmax<T><<<(unsigned)(n * hc), 256, 0, st>>>(S, n, scale, P);
-                VCB(cublasGemmStridedBatchedEx(cb, CUBLAS_OP_N, CUBLAS_OP_N, 128, n, n, &one, v + h0 * 128, dt, 2048, 128, P, dt, n,
-                                               (long long)nn, &zero, ao + h0 * 128, dt, 2048, 128, hc, ctype(),
-                                               CUBLAS_GEMM_DEFAULT));
+                for (int q0 = 0; q0 < n; q0 += query_tile) {
+                    const int rows = std::min(query_tile, n - q0);
+                    const long long stride = (long long)n * rows;
+                    const size_t query_offset = (size_t)q0 * D + h0 * 128;
+                    VCB(cublasGemmStridedBatchedEx(cb, CUBLAS_OP_T, CUBLAS_OP_N, n, rows, 128, &one,
+                                                   k + h0 * 128, dt, D, 128, q + query_offset, dt, D, 128,
+                                                   &zero, S, CUDA_R_32F, n, stride, hc, ctype(), CUBLAS_GEMM_DEFAULT));
+                    k_softmax<T><<<(unsigned)(rows * hc), 256, 0, st>>>(S, n, scale, P);
+                    VCB(cublasGemmStridedBatchedEx(cb, CUBLAS_OP_N, CUBLAS_OP_N, 128, rows, n, &one,
+                                                   v + h0 * 128, dt, D, 128, P, dt, n, stride,
+                                                   &zero, ao + query_offset, dt, D, 128, hc, ctype(), CUBLAS_GEMM_DEFAULT));
+                }
             }
             if (!qlinear<T>(L.wo, ao, n, q, err)) return false;
             k_add<T><<<g_nd, 256, 0, st>>>(hid, q, (size_t)n * D);
